@@ -406,7 +406,7 @@ fn supports_existing_heaps(device: &ID3D12Device) -> bool {
         )
     }
     .is_ok()
-        && feature.Supported != 0;
+        && feature.Supported == true;
     tracing::info!(
         supported,
         "XBridge D3D12 existing-system-memory heap capability"
