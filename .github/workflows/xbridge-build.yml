@@ -8,6 +8,8 @@ on:
       - "**/*.rs"
       - "**/Cargo.toml"
       - "Cargo.lock"
+      - "scripts/build-launcher.ps1"
+      - "launcher/Launcher.cs"
       - ".github/workflows/xbridge-build.yml"
   pull_request:
 
@@ -18,10 +20,13 @@ concurrency:
   group: xbridge-build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - name: Install pinned Rust toolchain
@@ -29,12 +34,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test XBridge runtime
         run: cargo test -p xbridge-runtime --locked
-      - name: Build Foxhound executable
-        run: cargo build --release --locked -p victory
-      - name: Upload executable
+      - name: Build complete Foxhound distribution
+        shell: pwsh
+        run: .\\scripts\\build-launcher.ps1 -Package
+      - name: Upload complete Windows package
         uses: actions/upload-artifact@v4
         with:
-          name: foxhound-xbridge-windows-release
-          path: target/release/victory.exe
+          name: foxhound-xbridge-windows-x64
+          path: |
+            target/foxhound-windows-x64.zip
+            target/foxhound-windows-x64/
           if-no-files-found: error
           retention-days: 14
