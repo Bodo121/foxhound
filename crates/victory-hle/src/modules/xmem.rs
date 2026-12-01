@@ -530,8 +530,11 @@ fn available_commit_bytes() -> Option<usize> {
         ..Default::default()
     };
     // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-    (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0)
-        .then(|| info.CommitLimit.saturating_sub(info.CommitTotal).saturating_mul(info.PageSize))
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0 {
+        Some(info.CommitLimit.saturating_sub(info.CommitTotal).saturating_mul(info.PageSize))
+    } else {
+        None
+    }
 }
 
 /// Prefer genuinely committed sections only for moderate page pools while
@@ -849,7 +852,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // streaming allocations remain sparse SEC_RESERVE sections.
     let wine = on_wine();
     let available_commit = available_commit_bytes();
-    let enabled = std::env::var("XBRIDGE_UMA_SECTIONS").map_or(true, |v| v.trim() != "0") || wine;
+    let enabled = !matches!(std::env::var("XBRIDGE_UMA_SECTIONS"), Ok(value) if value.trim() == "0") || wine;
     let mut fully_committed = section_should_commit(size, available_commit, wine, enabled);
     // SAFETY: plain pagefile-backed section creation.
     let mut handle = unsafe {
