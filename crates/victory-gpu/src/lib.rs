@@ -18,6 +18,14 @@
 /// Vendor-neutral memory and placement planning utilities from XBridge.
 pub use xbridge_runtime as xbridge;
 
+static XBRIDGE_RUNTIME: std::sync::OnceLock<xbridge::Runtime> = std::sync::OnceLock::new();
+
+/// Shared XBridge runtime used by the live D3D12 backend for allocation,
+/// adapter, transfer and telemetry observations.
+pub fn xbridge_runtime() -> &'static xbridge::Runtime {
+    XBRIDGE_RUNTIME.get_or_init(|| xbridge::Runtime::new(xbridge::MemoryBudget::default()))
+}
+
 #[cfg(windows)]
 mod ahead;
 mod ambient;
