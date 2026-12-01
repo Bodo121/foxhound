@@ -700,11 +700,16 @@ dependencies = [
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
+ "xbridge-runtime",
  "windows",
  "windows-sys",
  "zlib-rs",
 ]
 
+
+[[package]]
+name = "xbridge-runtime"
+version = "0.1.0"
 [[package]]
 name = "victory-hle"
 version = "0.1.0"

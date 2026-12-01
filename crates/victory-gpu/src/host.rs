@@ -1188,9 +1188,53 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0));
+        let adapter = factory
+            .as_ref()
+            .ok()
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()).ok());
+        if let Ok(factory) = factory {
+            let selected_luid = device.GetAdapterLuid();
+            let mut inventory = Vec::new();
+            for index in 0.. {
+                let Ok(found) = factory.EnumAdapters1(index) else { break };
+                let Ok(desc) = found.GetDesc1() else { continue };
+                if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 | DXGI_ADAPTER_FLAG_REMOTE.0 as u32) != 0 {
+                    continue;
+                }
+                let name_len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..name_len]);
+                let vendor = match desc.VendorId {
+                    0x1002 => crate::xbridge::Vendor::Amd,
+                    0x8086 => crate::xbridge::Vendor::Intel,
+                    0x10de => crate::xbridge::Vendor::Nvidia,
+                    _ => crate::xbridge::Vendor::Other,
+                };
+                let is_primary = desc.AdapterLuid.LowPart == selected_luid.LowPart
+                    && desc.AdapterLuid.HighPart == selected_luid.HighPart;
+                let is_integrated = desc.DedicatedVideoMemory < (512usize << 20);
+                tracing::info!(
+                    index,
+                    ?vendor,
+                    %name,
+                    dedicated_mb = desc.DedicatedVideoMemory >> 20,
+                    shared_mb = desc.SharedSystemMemory >> 20,
+                    is_integrated,
+                    is_primary,
+                    "XBridge DXGI adapter inventory"
+                );
+                inventory.push(crate::xbridge::Adapter {
+                    id: index,
+                    vendor,
+                    name,
+                    dedicated_bytes: desc.DedicatedVideoMemory as u64,
+                    shared_bytes: desc.SharedSystemMemory as u64,
+                    is_integrated,
+                    is_primary,
+                });
+            }
+            crate::xbridge_runtime().set_adapters(inventory);
+        }
         tracing::info!(software, "host D3D12 device ready");
         Ok(Host {
             device,
@@ -11903,6 +11947,7 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        crate::xbridge_runtime().set_budgets(budget, shared.Budget);
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

@@ -1,0 +1,40 @@
+name: XBridge release build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "xbridge/**"]
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/xbridge-build.yml"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xbridge-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test XBridge runtime
+        run: cargo test -p xbridge-runtime --locked
+      - name: Build Foxhound executable
+        run: cargo build --release --locked -p victory
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxhound-xbridge-windows-release
+          path: target/release/victory.exe
+          if-no-files-found: error
+          retention-days: 14
