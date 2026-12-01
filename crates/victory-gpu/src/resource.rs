@@ -1871,6 +1871,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    if make {
+        if let Some((host, _)) = made.as_ref() {
+            if host.xbridge_id != 0 {
+                crate::xbridge_runtime().touch(host.xbridge_id, crate::frame::current());
+            }
+        }
+    }
     made.clone()
 }
 
