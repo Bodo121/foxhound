@@ -293,6 +293,7 @@ mod pace {
         });
         if let Some(last) = s.last.replace(now) {
             let ms = (now - last).as_secs_f64() * 1e3;
+            crate::xbridge_runtime().record_frame_interval((ms * 1_000.0).round() as u64, 55_000);
             let band = BANDS.iter().position(|&edge| ms < edge).unwrap_or(BANDS.len());
             s.bands[band] += 1;
             s.sum_ms += ms;
