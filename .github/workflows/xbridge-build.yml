@@ -36,7 +36,7 @@ jobs:
         run: cargo test -p xbridge-runtime --locked
       - name: Build complete Foxhound distribution
         shell: pwsh
-        run: .\\scripts\\build-launcher.ps1 -Package
+        run: ./scripts/build-launcher.ps1 -Package
       - name: Upload complete Windows package
         uses: actions/upload-artifact@v4
         with:
