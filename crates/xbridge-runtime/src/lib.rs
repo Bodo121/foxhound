@@ -80,8 +80,7 @@ pub struct Telemetry {
     pub dirty_bytes: u64,
     pub bytes_moved: u64,
     pub transfer_batches: u64,
-    pub frame_cpu_micros: u64,
-    pub frame_gpu_micros: u64,
+    pub frame_interval_micros: u64,
     pub frame_stalls: u64,
 }
 
@@ -221,11 +220,14 @@ impl Runtime {
         PlacementAdvice::Keep
     }
 
-    pub fn record_frame(&self, cpu_micros: u64, gpu_micros: u64, stalls: u64) {
+    /// Record a measured interval between frame beginnings; this is a pacing
+    /// metric, not a claim about CPU or GPU execution time.
+    pub fn record_frame_interval(&self, interval_micros: u64, hitch_threshold_micros: u64) {
         if let Ok(mut s) = self.state.lock() {
-            s.telemetry.frame_cpu_micros = cpu_micros;
-            s.telemetry.frame_gpu_micros = gpu_micros;
-            s.telemetry.frame_stalls = s.telemetry.frame_stalls.saturating_add(stalls);
+            s.telemetry.frame_interval_micros = interval_micros;
+            if interval_micros > hitch_threshold_micros {
+                s.telemetry.frame_stalls = s.telemetry.frame_stalls.saturating_add(1);
+            }
         }
     }
 
