@@ -1077,12 +1077,11 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 }
 
 impl Memory {
-    fn class_for_heap(heap_kind: u32) -> crate::xbridge::MemoryClass {
-        match heap_kind {
-            1 => crate::xbridge::MemoryClass::GpuLocal,
-            4 => crate::xbridge::MemoryClass::GpuShared,
-            _ => crate::xbridge::MemoryClass::CpuFast,
-        }
+    fn class_for_heap(_heap_kind: u32) -> crate::xbridge::MemoryClass {
+        // This Memory is host-allocated CPU virtual memory standing in for
+        // console memory. It is not a D3D12 allocation and must not be
+        // counted as physical VRAM; live D3D12 resources are tracked below.
+        crate::xbridge::MemoryClass::CpuFast
     }
 
     fn tracked(
