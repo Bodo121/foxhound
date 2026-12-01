@@ -3794,18 +3794,25 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
-        use windows::core::Interface;
-        let xbridge_id = buffer.as_raw() as usize as u64;
-        // Count the actual D3D12 buffer allocation, not only the requested
-        // title span (the driver may round the resource width).
-        let allocated_bytes = unsafe { buffer.GetDesc() }.Width;
-        crate::xbridge_runtime().register(
-            xbridge_id,
-            allocated_bytes,
-            crate::xbridge::MemoryClass::GpuLocal,
-            crate::frame::current(),
-            false,
-        );
+        // Test-only unbacked copies use a sentinel COM pointer and GPU address
+        // zero; do not query or register that sentinel as a real D3D12 object.
+        let xbridge_id = if gpu == 0 {
+            0
+        } else {
+            use windows::core::Interface;
+            let id = buffer.as_raw() as usize as u64;
+            // Count the actual D3D12 buffer allocation, not only the requested
+            // title span (the driver may round the resource width).
+            let allocated_bytes = unsafe { buffer.GetDesc() }.Width;
+            crate::xbridge_runtime().register(
+                id,
+                allocated_bytes,
+                crate::xbridge::MemoryClass::GpuLocal,
+                crate::frame::current(),
+                false,
+            );
+            id
+        };
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
