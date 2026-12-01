@@ -125,7 +125,11 @@ fn reserve_low_address(
     unsafe { GetSystemInfo(&mut system) };
     let granularity = (system.dwAllocationGranularity as usize).max(64 << 10);
     let limit = highest.saturating_add(1);
-    let mut cursor = granularity;
+    // Start at zero, not one allocation-granularity above it. VirtualQueryEx
+    // can report the initial free region as [0, granularity); starting at
+    // granularity would query that same region, see region_end == cursor,
+    // and incorrectly terminate before examining any usable low VA.
+    let mut cursor = 0usize;
     let mut largest_free = 0usize;
 
     while cursor < limit {
@@ -183,9 +187,16 @@ fn reserve_low_address(
         }
 
         if region_end <= cursor {
-            break;
+            // Defensive forward progress if VirtualQueryEx returns a region
+            // whose end is at/below the queried address (e.g. the low guard
+            // range). Never let one boundary hide the rest of the 32-bit VA.
+            let Some(next) = cursor.checked_add(granularity) else {
+                break;
+            };
+            cursor = next;
+        } else {
+            cursor = region_end;
         }
-        cursor = region_end;
     }
     (std::ptr::null_mut(), largest_free)
 }
@@ -3039,6 +3050,10 @@ mod tests {
 
     #[test]
     fn low_address_candidates_are_aligned_and_stay_inside_the_free_region() {
+        assert_eq!(
+            low_address_candidates(0, 0x500000, 0x200000, 0x10000),
+            Some([0x10000, 0x300000])
+        );
         assert_eq!(
             low_address_candidates(0x12345, 0x500000, 0x200000, 0x10000),
             Some([0x20000, 0x300000])
