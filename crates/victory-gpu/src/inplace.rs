@@ -147,58 +147,56 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         let end = start_usize.checked_add(len_usize)?.next_multiple_of(K64);
         let bytes = end.checked_sub(at)?;
         if let Cover::Run(section, section_offset) = cover(at, bytes)
-            && let Some((section_bytes, committed)) = section_info(section)
-            && committed
-            && section_offset.checked_add(bytes as u64).is_some_and(|end| end <= section_bytes)
             && STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len <= most()
         {
-                let host = crate::host::host()?;
-                if !supports_existing_heaps(&host.device) {
+            let host = crate::host::host()?;
+            if !supports_existing_heaps(&host.device) {
+                return None;
+            }
+            let heap = match section_heap(&host.device, section, section_offset, bytes as u64) {
+                Ok(Some(heap)) => heap,
+                Ok(None) => return None,
+                Err(error) => {
+                    if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(
+                            section,
+                            section_offset,
+                            bytes,
+                            %error,
+                            "XBridge could not open committed XMem section as a D3D12 heap; using shadow copies"
+                        );
+                    }
                     return None;
                 }
-                let heap = match section_heap(&host.device, section) {
-                    Ok(heap) => heap,
-                    Err(error) => {
-                        if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
-                            tracing::warn!(
-                                section,
-                                section_offset,
-                                bytes,
-                                %error,
-                                "XBridge could not open committed XMem section as a D3D12 heap; using shadow copies"
-                            );
-                        }
-                        return None;
+            };
+            let buffer = match place(&host.device, &heap, section_offset, bytes as u64) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(
+                            section,
+                            section_offset,
+                            bytes,
+                            %error,
+                            "XBridge could not place a resource over committed XMem section; using shadow copies"
+                        );
                     }
-                };
-                let buffer = match place(&host.device, &heap, section_offset, bytes as u64) {
-                    Ok(buffer) => buffer,
-                    Err(error) => {
-                        if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
-                            tracing::warn!(
-                                section,
-                                section_offset,
-                                bytes,
-                                %error,
-                                "XBridge could not place a resource over committed XMem section; using shadow copies"
-                            );
-                        }
-                        return None;
-                    }
-                };
-                // SAFETY: a live placed buffer in a committed, CPU-mapped section.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at as u64);
-                tracing::debug!(
-                    section,
-                    section_offset,
-                    bytes,
-                    start = format_args!("{start:#x}"),
-                    "XBridge direct shared-memory placement"
-                );
-                let stat = if window { 0 } else { 2 };
-                STATS[stat].fetch_add(1, Ordering::Relaxed);
-                STATS[stat + 1].fetch_add(len, Ordering::Relaxed);
-                return Some(Placed { buffer, heap, gpu, bias: start - at as u64 });
+                    return None;
+                }
+            };
+            // SAFETY: a live placed buffer in a committed, CPU-mapped section.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at as u64);
+            tracing::debug!(
+                section,
+                section_offset,
+                bytes,
+                start = format_args!("{start:#x}"),
+                "XBridge direct shared-memory placement"
+            );
+            let stat = if window { 0 } else { 2 };
+            STATS[stat].fetch_add(1, Ordering::Relaxed);
+            STATS[stat + 1].fetch_add(len, Ordering::Relaxed);
+            return Some(Placed { buffer, heap, gpu, bias: start - at as u64 });
         }
     }
 
@@ -415,15 +413,29 @@ fn supports_existing_heaps(device: &ID3D12Device) -> bool {
     supported
 }
 
-fn section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
-    let key = (section, device.as_raw() as usize);
+fn section_heap(
+    device: &ID3D12Device,
+    section: usize,
+    offset: u64,
+    bytes: u64,
+) -> windows::core::Result<Option<ID3D12Heap>> {
+    // Hold the heap-cache mutex while validating and opening the section.
+    // The XMem section-gone callback takes this same lock before removing
+    // metadata and allowing the underlying HANDLE to close/reuse.
     let heaps = SECTION_HEAPS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(heap) = heaps.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(heap.0.clone());
+    let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((section_bytes, committed)) = section_info(section) else {
+        return Ok(None);
+    };
+    if !committed || offset.checked_add(bytes).is_none_or(|end| end > section_bytes) {
+        return Ok(None);
+    }
+    let key = (section, device.as_raw() as usize);
+    if let Some(heap) = heaps.get(&key) {
+        return Ok(Some(heap.0.clone()));
     }
     let made = open(device, From::Section(section))?;
-    let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(heaps.entry(key).or_insert(SharedSectionHeap(made)).0.clone())
+    Ok(Some(heaps.entry(key).or_insert(SharedSectionHeap(made)).0.clone()))
 }
 
 /// Size and commitment mode recorded by the XMem section owner.
@@ -445,10 +457,10 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    if let Some(heaps) = SECTION_HEAPS.get() {
-        heaps.lock().unwrap_or_else(|e| e.into_inner()).retain(|(section_id, _), _| *section_id != section);
-    }
+    let heaps = SECTION_HEAPS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
     let mut v = views_mut();
+    heaps.retain(|(section_id, _), _| *section_id != section);
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
@@ -457,20 +469,21 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 }
 
 pub fn title_memory_section_gone(section: usize) {
+    let heaps = SECTION_HEAPS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
         v.sections.retain(|entry| entry.0 != section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    heaps.retain(|(section_id, _), _| *section_id != section);
+    drop(heaps);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
         // (crate::watch::title_memory_reading), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
-    }
-    if let Some(heaps) = SECTION_HEAPS.get() {
-        heaps.lock().unwrap_or_else(|e| e.into_inner()).retain(|(section_id, _), _| *section_id != section);
     }
 }
 /// The runtime mapped `[at, at + len)` as a view of `section` from
