@@ -1015,6 +1015,8 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Stable identity used by XBridge until this allocation is released.
+    xbridge_id: u64,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1075,27 +1077,49 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 }
 
 impl Memory {
+    fn class_for_heap(heap_kind: u32) -> crate::xbridge::MemoryClass {
+        match heap_kind {
+            1 => crate::xbridge::MemoryClass::GpuLocal,
+            4 => crate::xbridge::MemoryClass::GpuShared,
+            _ => crate::xbridge::MemoryClass::CpuFast,
+        }
+    }
+
+    fn tracked(
+        ptr: NonNull<u8>,
+        layout: Layout,
+        attributes: Option<u64>,
+        class: crate::xbridge::MemoryClass,
+    ) -> Memory {
+        let xbridge_id = ptr.as_ptr() as u64;
+        crate::xbridge_runtime().register(
+            xbridge_id,
+            layout.size() as u64,
+            class,
+            crate::frame::current(),
+            false,
+        );
+        Memory { ptr, layout, attributes, xbridge_id }
+    }
+
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+        let class = Self::class_for_heap(heap_kind);
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
-            return Memory::new(info);
+            return Self::new_class(info, class);
         };
         let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
             .map_err(|_| E_INVALIDARG)?;
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
-        // SAFETY: the allocator handed out `size` bytes.
+        // SAFETY: the allocator handed out size bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
-        Ok(Memory {
-            ptr,
-            layout,
-            attributes: Some(attributes),
-        })
+        Ok(Self::tracked(ptr, layout, Some(attributes), class))
     }
 
-    /// `size` zeroed bytes aligned to `alignment` (a power of two).
+    /// size zeroed bytes aligned to alignment (a power of two).
     pub(crate) fn zeroed(size: u64, alignment: u64) -> Result<Memory, HRESULT> {
         Memory::new(AllocationInfo { size, alignment })
     }
@@ -1105,6 +1129,10 @@ impl Memory {
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
+        Self::new_class(info, crate::xbridge::MemoryClass::CpuFast)
+    }
+
+    fn new_class(info: AllocationInfo, class: crate::xbridge::MemoryClass) -> Result<Memory, HRESULT> {
         let layout = usize::try_from(info.size)
             .ok()
             .zip(usize::try_from(info.alignment).ok())
@@ -1119,16 +1147,13 @@ impl Memory {
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
-        Ok(Memory {
-            ptr,
-            layout,
-            attributes: None,
-        })
+        Ok(Self::tracked(ptr, layout, None, class))
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        crate::xbridge_runtime().unregister(self.xbridge_id);
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -1188,7 +1213,7 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
-    let memory = match Memory::new(info) {
+    let memory = match Memory::new_class(info, Memory::class_for_heap(desc.properties.kind)) {
         Ok(memory) => memory,
         Err(hr) => {
             refused("a heap", hr, desc.size, desc.properties.kind, 0);
