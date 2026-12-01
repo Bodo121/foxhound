@@ -432,6 +432,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    // Feed the real upload payload into XBridge telemetry. The GPU copy/dispatch
+    // remains owned by Foxhound's existing fence-safe submission path.
+    let transferred = total_run_bytes.saturating_add(total_pair_words.saturating_mul(4));
+    crate::xbridge_runtime().record_transfer(transferred, copies.len() as u64);
     Some(Own { memory, copies })
 }
 
