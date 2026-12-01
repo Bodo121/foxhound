@@ -88,6 +88,7 @@ pub struct Telemetry {
 #[derive(Default)]
 struct State {
     resources: BTreeMap<ResourceId, Resource>,
+    adapters: Vec<Adapter>,
     budget: MemoryBudget,
     telemetry: Telemetry,
 }
@@ -99,7 +100,7 @@ impl Runtime {
         Self { state: Mutex::new(State { budget, ..State::default() }) }
     }
 
-    pub fn register(&self, id: ResourceId, bytes: u64, class: MemoryClass, frame: u64, pinned: bool) -> bool {
+    /// Update the host-reported memory budgets without overwriting tracked usage.\n    pub fn set_budgets(&self, vram_budget: u64, host_budget: u64) {\n        if let Ok(mut s) = self.state.lock() {\n            s.budget.vram_budget = vram_budget;\n            s.budget.host_budget = host_budget;\n        }\n    }\n\n    /// Replace the discovered DXGI adapter inventory.\n    pub fn set_adapters(&self, adapters: Vec<Adapter>) {\n        if let Ok(mut s) = self.state.lock() {\n            s.adapters = adapters;\n        }\n    }\n\n    pub fn adapters(&self) -> Vec<Adapter> {\n        self.state.lock().map(|s| s.adapters.clone()).unwrap_or_default()\n    }\n\n    pub fn recommended_graphics_adapter(&self) -> Option<Adapter> {\n        let s = self.state.lock().ok()?;\n        select_graphics_adapter(&s.adapters).cloned()\n    }\n\n    /// Record the staging/upload traffic already submitted by the host backend.\n    pub fn record_transfer(&self, bytes: u64, batches: u64) {\n        if let Ok(mut s) = self.state.lock() {\n            s.telemetry.bytes_moved = s.telemetry.bytes_moved.saturating_add(bytes);\n            s.telemetry.transfer_batches = s.telemetry.transfer_batches.saturating_add(batches);\n        }\n    }\n\n    pub fn register(&self, id: ResourceId, bytes: u64, class: MemoryClass, frame: u64, pinned: bool) -> bool {
         let Ok(mut s) = self.state.lock() else { return false; };
         if s.resources.contains_key(&id) { return false; }
         let r = Resource { id, bytes, class, last_used_frame: frame, access_count: 0, dirty: Vec::new(), pinned };
