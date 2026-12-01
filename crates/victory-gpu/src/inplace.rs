@@ -139,7 +139,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // file-mapping heap and put a buffer over the exact section offsets. This
     // path is independent of VICTORY_INPLACE and is disabled explicitly with
     // XBRIDGE_UMA_SECTIONS=0.
-    let section_uma = !matches!(std::env::var("XBRIDGE_UMA_SECTIONS"), Ok(value) if value.trim() == "0");
+    let section_uma = section_uma_enabled();
     if section_uma && len > 0 {
         let start_usize = usize::try_from(start).ok()?;
         let len_usize = usize::try_from(len).ok()?;
@@ -376,6 +376,11 @@ unsafe impl Send for SharedSectionHeap {}
 unsafe impl Sync for SharedSectionHeap {}
 
 static SECTION_HEAPS: OnceLock<Mutex<HashMap<(usize, usize), SharedSectionHeap>>> = OnceLock::new();
+
+fn section_uma_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !matches!(std::env::var("XBRIDGE_UMA_SECTIONS"), Ok(value) if value.trim() == "0"))
+}
 
 fn section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
     let key = (section, device.as_raw() as usize);
