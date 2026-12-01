@@ -328,6 +328,16 @@ mod tests {
     }
 
     #[test]
+    fn gpu_shared_allocations_are_counted_as_host_side_memory() {
+        let x = runtime();
+        x.register(3, 512, MemoryClass::GpuShared, 0, false);
+        assert_eq!(x.telemetry().gpu_local_bytes, 0);
+        assert_eq!(x.telemetry().host_bytes, 512);
+        x.unregister(3);
+        assert_eq!(x.telemetry().host_bytes, 0);
+    }
+
+    #[test]
     fn allocation_telemetry_is_separate_from_dxgi_physical_usage() {
         let x = runtime();
         x.register(2, 256, MemoryClass::GpuLocal, 0, false);
