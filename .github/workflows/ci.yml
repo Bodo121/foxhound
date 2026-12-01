@@ -29,5 +29,5 @@ jobs:
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests (serialized: process-global GPU memory hooks)
+      - name: "Tests (serialized process-global GPU memory hooks)"
         run: cargo test --workspace --locked -- --test-threads=1
