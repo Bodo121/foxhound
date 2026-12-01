@@ -328,6 +328,27 @@ mod tests {
     }
 
     #[test]
+    fn hot_shared_resource_is_recommended_for_local_vram_when_headroom_returns() {
+        let x = runtime();
+        x.set_budgets(1_000, 100, 10_000, 500);
+        x.register(11, 64, MemoryClass::GpuShared, 0, false);
+        for frame in 1..=20 {
+            x.touch(11, frame);
+        }
+        // Past the short prefetch window, the repeatedly-used shared resource
+        // is eligible to return to local VRAM when the budget has headroom.
+        assert_eq!(x.placement_advice(11, 24), PlacementAdvice::MoveToGpu);
+    }
+
+    #[test]
+    fn cold_local_resource_is_recommended_for_host_memory_under_pressure() {
+        let x = runtime();
+        x.set_budgets(1_000, 950, 10_000, 500);
+        x.register(12, 64, MemoryClass::GpuLocal, 0, false);
+        assert_eq!(x.placement_advice(12, 200), PlacementAdvice::MoveToHost);
+    }
+
+    #[test]
     fn gpu_shared_allocations_are_counted_as_host_side_memory() {
         let x = runtime();
         x.register(3, 512, MemoryClass::GpuShared, 0, false);
