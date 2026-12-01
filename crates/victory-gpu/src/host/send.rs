@@ -111,10 +111,17 @@ pub(super) struct Memory {
     data: usize,
     gpu: u64,
     size: u64,
+    xbridge_id: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        crate::xbridge_runtime().unregister(self.xbridge_id);
+    }
+}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
@@ -165,11 +172,21 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: a live upload/card buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    use windows::core::Interface;
+    let xbridge_id = buffer.as_raw() as usize as u64;
+    crate::xbridge_runtime().register(
+        xbridge_id,
+        size,
+        crate::xbridge::MemoryClass::Staging,
+        crate::frame::current(),
+        true,
+    );
     Some(Memory {
         buffer,
         data: data as usize,
         gpu,
         size,
+        xbridge_id,
     })
 }
 
