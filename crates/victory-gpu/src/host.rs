@@ -11947,7 +11947,7 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        crate::xbridge_runtime().set_budgets(budget, shared.Budget);
+        crate::xbridge_runtime().set_budgets(budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage);
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
