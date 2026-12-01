@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MEM_RESERVE_PLACEHOLDER, MEM_FREE, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
@@ -84,6 +84,93 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Try explicit low-address holes when the address-requirements allocator
+/// cannot find the title's 32-bit reservation. Windows requires explicit
+/// base addresses to be aligned to the system allocation granularity and
+/// does not accept address-requirement parameters with a non-null base.
+fn reserve_low_address(
+    size: usize,
+    kind: u32,
+    protect: u32,
+    highest: usize,
+) -> (*mut c_void, usize) {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+    let mut system = SYSTEM_INFO::default();
+    // SAFETY: GetSystemInfo initializes the complete structure.
+    unsafe { GetSystemInfo(&mut system) };
+    let granularity = (system.dwAllocationGranularity as usize).max(64 << 10);
+    let limit = highest.saturating_add(1);
+    let mut cursor = granularity;
+    let mut largest_free = 0usize;
+
+    while cursor < limit {
+        // SAFETY: a plain query of this process's address space.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: info is writable and correctly sized.
+        let queried = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                cursor as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+
+        let region_start = (info.BaseAddress as usize).max(cursor);
+        let region_end = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(limit);
+
+        if info.State == MEM_FREE && region_end > region_start {
+            let first = region_start
+                .max(granularity)
+                .div_ceil(granularity)
+                .saturating_mul(granularity);
+            if first < region_end {
+                largest_free = largest_free.max(region_end - first);
+                if size <= region_end - first {
+                    let last = (region_end - size) / granularity * granularity;
+                    let candidates = [first, last];
+                    for (i, candidate) in candidates.into_iter().enumerate() {
+                        if (i == 1 && candidate == first)
+                            || candidate < first
+                            || candidate.checked_add(size).is_none_or(|end| end > region_end)
+                        {
+                            continue;
+                        }
+                        // SAFETY: this exact range was just queried as free;
+                        // VirtualAlloc2 atomically reserves it if still free.
+                        let at = unsafe {
+                            VirtualAlloc2(
+                                GetCurrentProcess(),
+                                candidate as *const c_void,
+                                size,
+                                kind,
+                                protect,
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                        };
+                        if !at.is_null() {
+                            return (at, largest_free);
+                        }
+                    }
+                }
+            }
+        }
+
+        if region_end <= cursor {
+            break;
+        }
+        cursor = region_end;
+    }
+    (std::ptr::null_mut(), largest_free)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -143,7 +230,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -158,16 +245,30 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut initial_error = None;
+    let mut largest_low_hole = 0usize;
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 {
+        initial_error = Some(std::io::Error::last_os_error().to_string());
+        (at, largest_low_hole) = reserve_low_address(size, kind, protect, highest);
+        if !at.is_null() {
+            tracing::warn!(
+                at = format_args!("{at:p}"),
+                size,
+                largest_low_hole_mb = largest_low_hole >> 20,
+                "XMemVirtualAlloc: recovered 32-bit reservation from an explicit low-address hole"
+            );
+        }
+    }
     if at.is_null() {
-        let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
-            commit_refused(size, "virtual memory", error);
+            commit_refused(size, "virtual memory", std::io::Error::last_os_error());
         } else {
             tracing::warn!(
                 size,
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
-                %error,
+                initial_error = initial_error.as_deref().unwrap_or("not available"),
+                largest_low_hole_mb = largest_low_hole >> 20,
                 "XMemVirtualAlloc refused"
             );
         }
