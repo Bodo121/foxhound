@@ -487,6 +487,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
+/// Forget a 32-bit reservation after Windows has fully released it.
+fn forget_low_reservation(address: usize) {
+    LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(base, _)| base != address);
+}
+
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
@@ -496,7 +504,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                forget_low_reservation(address as usize);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -2954,7 +2964,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed != 0
+        && kind & MEM_RELEASE != 0
+        && size == 0
+        && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
+    {
+        forget_low_reservation(address as usize);
+    }
+    freed
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -3170,6 +3188,11 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        // Release the low reservation as the title would; it must no longer
+        // participate in later renderer page reordering if Windows reuses it.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+        forget_low_reservation(base as usize);
+        assert!(!LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize));
     }
 
     #[test]
