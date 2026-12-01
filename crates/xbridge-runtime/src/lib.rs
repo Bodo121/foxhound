@@ -292,6 +292,42 @@ mod tests {
     }
 
     #[test]
+    fn adapter_inventory_recommends_discrete_amd_over_integrated_intel() {
+        let x = runtime();
+        x.set_adapters(vec![
+            Adapter {
+                id: 0,
+                vendor: Vendor::Intel,
+                name: "Intel integrated".into(),
+                dedicated_bytes: 128 << 20,
+                shared_bytes: 8 << 30,
+                is_integrated: true,
+                is_primary: false,
+            },
+            Adapter {
+                id: 1,
+                vendor: Vendor::Amd,
+                name: "AMD discrete".into(),
+                dedicated_bytes: 10 << 30,
+                shared_bytes: 8 << 30,
+                is_integrated: false,
+                is_primary: true,
+            },
+        ]);
+        assert_eq!(x.recommended_graphics_adapter().unwrap().id, 1);
+    }
+
+    #[test]
+    fn frame_telemetry_counts_long_intervals_as_hitches() {
+        let x = runtime();
+        x.record_frame_interval(16_667, 55_000);
+        x.record_frame_interval(70_000, 55_000);
+        let telemetry = x.telemetry();
+        assert_eq!(telemetry.frame_interval_micros, 70_000);
+        assert_eq!(telemetry.frame_stalls, 1);
+    }
+
+    #[test]
     fn allocation_telemetry_is_separate_from_dxgi_physical_usage() {
         let x = runtime();
         x.register(2, 256, MemoryClass::GpuLocal, 0, false);
