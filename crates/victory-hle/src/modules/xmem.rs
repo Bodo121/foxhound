@@ -560,8 +560,12 @@ struct Section {
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
-    /// A bit per page: committed, as far as [`Section::window`] asked.
+    /// A bit per page: physically committed in the section.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// A bit per page: exposed through a writable guest view/window. Kept
+    /// separate because SEC_COMMIT pages are physically committed at
+    /// creation but remain fresh until the guest can observe or write them.
+    used: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl Section {
@@ -609,6 +613,11 @@ impl Section {
             }
             page += run;
         }
+        // A returned writable window may now be filled by DirectStorage or
+        // another guest writer, so these pages are no longer safe to reorder.
+        for p in index..index + n {
+            self.used[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+        }
         Some(base + index * PAGE)
     }
 }
@@ -618,9 +627,6 @@ impl Section {
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
-        if self.fully_committed {
-            return true;
-        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -629,15 +635,19 @@ impl Section {
                 word.load(Ordering::Acquire) & bit != 0
             })
         };
-        if lean() && done() {
-            return true;
+        if !self.fully_committed && !(lean() && done()) {
+            if !counted(Call::Commit, || commit(base, len)) {
+                return false;
+            }
+            for p in pages.clone() {
+                let (word, bit) = bit(p);
+                word.fetch_or(bit, Ordering::AcqRel);
+            }
         }
-        if !counted(Call::Commit, || commit(base, len)) {
-            return false;
-        }
+        // The title is about to be shown these pages. They may now contain
+        // observable data and cannot be exchanged by arrange().
         for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            self.used[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
         }
         true
     }
@@ -912,6 +922,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64))
             .map(|_| std::sync::atomic::AtomicU64::new(if fully_committed { u64::MAX } else { 0 }))
+            .collect(),
+        used: (0..n.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect(),
     });
     let mut table = page_table_mut();
@@ -1383,7 +1396,7 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         return;
     }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let fresh = |index: usize| section.used[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages
