@@ -139,7 +139,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // file-mapping heap and put a buffer over the exact section offsets. This
     // path is independent of VICTORY_INPLACE and is disabled explicitly with
     // XBRIDGE_UMA_SECTIONS=0.
-    let section_uma = std::env::var("XBRIDGE_UMA_SECTIONS").map_or(true, |v| v.trim() != "0");
+    let section_uma = !matches!(std::env::var("XBRIDGE_UMA_SECTIONS"), Ok(value) if value.trim() == "0");
     if section_uma && len > 0 {
         let start_usize = usize::try_from(start).ok()?;
         let len_usize = usize::try_from(len).ok()?;
@@ -369,16 +369,24 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
 });
 /// Open D3D12 heaps for committed physical-page sections once and reuse the
 /// COM heap object while placed buffers still reference the section.
-static SECTION_HEAPS: OnceLock<Mutex<HashMap<usize, ID3D12Heap>>> = OnceLock::new();
+struct SharedSectionHeap(ID3D12Heap);
+
+// SAFETY: D3D12 heap objects are free-threaded COM objects; the host already
+// submits and releases D3D12 resources across its worker threads.
+unsafe impl Send for SharedSectionHeap {}
+unsafe impl Sync for SharedSectionHeap {}
+
+static SECTION_HEAPS: OnceLock<Mutex<HashMap<(usize, usize), SharedSectionHeap>>> = OnceLock::new();
 
 fn section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
+    let key = (section, device.as_raw() as usize);
     let heaps = SECTION_HEAPS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(heap) = heaps.lock().unwrap_or_else(|e| e.into_inner()).get(&section).cloned() {
-        return Ok(heap);
+    if let Some(heap) = heaps.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(heap.0.clone());
     }
     let made = open(device, From::Section(section))?;
     let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(heaps.entry(section).or_insert(made).clone())
+    Ok(heaps.entry(key).or_insert(SharedSectionHeap(made)).0.clone())
 }
 
 /// Size and commitment mode recorded by the XMem section owner.
@@ -401,7 +409,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     if let Some(heaps) = SECTION_HEAPS.get() {
-        heaps.lock().unwrap_or_else(|e| e.into_inner()).remove(&section);
+        heaps.lock().unwrap_or_else(|e| e.into_inner()).retain(|(section_id, _), _| *section_id != section);
     }
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
@@ -425,7 +433,7 @@ pub fn title_memory_section_gone(section: usize) {
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
     }
     if let Some(heaps) = SECTION_HEAPS.get() {
-        heaps.lock().unwrap_or_else(|e| e.into_inner()).remove(&section);
+        heaps.lock().unwrap_or_else(|e| e.into_inner()).retain(|(section_id, _), _| *section_id != section);
     }
 }
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -1479,6 +1487,20 @@ pub(crate) mod tests {
     }
 
     /// What the runtime forgets when memory is mapped anew.
+    #[test]
+    fn only_committed_sections_are_reported_as_openable() {
+        let handle = 0x7fff_0000_1234usize;
+        title_memory_section(handle, 8 * K64 as u64, true);
+        assert_eq!(section_info(handle), Some((8 * K64 as u64, true)));
+        title_memory_section_gone(handle);
+        assert_eq!(section_info(handle), None);
+
+        let reserved = handle + 1;
+        title_memory_section(reserved, 8 * K64 as u64, false);
+        assert_eq!(section_info(reserved), Some((8 * K64 as u64, false)));
+        title_memory_section_gone(reserved);
+    }
+
     #[test]
     fn remapped_memory_forgets_its_views() {
         let at = 0x7_4000_0000usize;
