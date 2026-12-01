@@ -146,12 +146,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         let at = start_usize & !(K64 - 1);
         let end = start_usize.checked_add(len_usize)?.next_multiple_of(K64);
         let bytes = end.checked_sub(at)?;
-        if let Cover::Run(section, section_offset) = cover(at, bytes) {
-            if let Some((section_bytes, committed)) = section_info(section)
-                && committed
-                && section_offset.checked_add(bytes as u64).is_some_and(|end| end <= section_bytes)
-                && STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len <= most()
-            {
+        if let Cover::Run(section, section_offset) = cover(at, bytes)
+            && let Some((section_bytes, committed)) = section_info(section)
+            && committed
+            && section_offset.checked_add(bytes as u64).is_some_and(|end| end <= section_bytes)
+            && STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len <= most()
+        {
                 let host = crate::host::host()?;
                 let heap = match section_heap(&host.device, section) {
                     Ok(heap) => heap,
@@ -196,7 +196,6 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
                 STATS[stat].fetch_add(1, Ordering::Relaxed);
                 STATS[stat + 1].fetch_add(len, Ordering::Relaxed);
                 return Some(Placed { buffer, heap, gpu, bias: start - at as u64 });
-            }
         }
     }
 
