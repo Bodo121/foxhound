@@ -196,6 +196,18 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             let stat = if window { 0 } else { 2 };
             STATS[stat].fetch_add(1, Ordering::Relaxed);
             STATS[stat + 1].fetch_add(len, Ordering::Relaxed);
+            let number = SECTION_PLACEMENTS.fetch_add(1, Ordering::Relaxed) + 1;
+            let total_bytes = SECTION_PLACED_BYTES.fetch_add(len, Ordering::Relaxed) + len;
+            if number <= 8 || number.is_multiple_of(1000) {
+                tracing::info!(
+                    number,
+                    section,
+                    section_offset,
+                    bytes = len,
+                    total_placed_mb = total_bytes >> 20,
+                    "XBridge direct shared-section buffer placement"
+                );
+            }
             return Some(Placed { buffer, heap, gpu, bias: start - at as u64 });
         }
     }
@@ -377,6 +389,8 @@ unsafe impl Send for SharedSectionHeap {}
 unsafe impl Sync for SharedSectionHeap {}
 
 static SECTION_HEAPS: OnceLock<Mutex<HashMap<(usize, usize), SharedSectionHeap>>> = OnceLock::new();
+static SECTION_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+static SECTION_PLACED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn section_uma_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
