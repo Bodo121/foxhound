@@ -139,7 +139,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // file-mapping heap and put a buffer over the exact section offsets. This
     // path is independent of VICTORY_INPLACE and is disabled explicitly with
     // XBRIDGE_UMA_SECTIONS=0.
-    let section_uma = std::env::var("XBRIDGE_UMA_SECTIONS").is_ok_and(|v| v.trim() != "0");
+    let section_uma = std::env::var("XBRIDGE_UMA_SECTIONS").map_or(true, |v| v.trim() != "0");
     if section_uma && len > 0 {
         let start_usize = usize::try_from(start).ok()?;
         let len_usize = usize::try_from(len).ok()?;
