@@ -3781,6 +3781,9 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if self.xbridge_id != 0 {
+            crate::xbridge_runtime().touch(self.xbridge_id, crate::frame::current());
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3865,6 +3868,9 @@ impl Shadow {
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
             return;
+        }
+        if self.xbridge_id != 0 {
+            crate::xbridge_runtime().touch(self.xbridge_id, crate::frame::current());
         }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
