@@ -2611,8 +2611,13 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         if !in_pc_heap(&host.texture) {
             return false;
         }
+        let xbridge_recommends_local = host.xbridge_id != 0
+            && matches!(
+                crate::xbridge_runtime().placement_advice(host.xbridge_id, crate::frame::current()),
+                crate::xbridge::PlacementAdvice::MoveToGpu
+            );
         let idle = used != 0
-            && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
+            && (crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES) || xbridge_recommends_local)
             && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
@@ -2820,10 +2825,19 @@ impl HostTexture {
         let bytes = host_bytes(&texture);
         use windows::core::Interface;
         let xbridge_id = texture.as_raw() as usize as u64;
+        // The title can run out of local VRAM: Foxhound then puts this
+        // mirror in a custom L0 heap (CPU-visible system memory). Keep that
+        // distinct from a DEFAULT/L1 allocation so XBridge can advise it
+        // back into local VRAM when headroom returns.
+        let memory_class = if in_pc_heap(&texture) {
+            crate::xbridge::MemoryClass::GpuShared
+        } else {
+            crate::xbridge::MemoryClass::GpuLocal
+        };
         crate::xbridge_runtime().register(
             xbridge_id,
             bytes,
-            crate::xbridge::MemoryClass::GpuLocal,
+            memory_class,
             crate::frame::current(),
             false,
         );
