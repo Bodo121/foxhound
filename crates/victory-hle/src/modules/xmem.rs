@@ -125,11 +125,11 @@ fn reserve_low_address(
     unsafe { GetSystemInfo(&mut system) };
     let granularity = (system.dwAllocationGranularity as usize).max(64 << 10);
     let limit = highest.saturating_add(1);
-    // Start at zero, not one allocation-granularity above it. VirtualQueryEx
-    // can report the initial free region as [0, granularity); starting at
-    // granularity would query that same region, see region_end == cursor,
-    // and incorrectly terminate before examining any usable low VA.
-    let mut cursor = 0usize;
+    // Query inside the first region, but below the allocation granularity.
+    // VirtualQueryEx can report that region as [0, granularity); starting at
+    // granularity would query the same region, see region_end == cursor, and
+    // incorrectly terminate before examining any usable low VA.
+    let mut cursor = (system.dwPageSize as usize).max(1);
     let mut largest_free = 0usize;
 
     while cursor < limit {
