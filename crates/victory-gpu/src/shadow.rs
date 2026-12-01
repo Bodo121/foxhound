@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_MEMORY_POOL_L0, ID3D12Resource};
+use windows::core::Interface;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -3290,6 +3291,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
+            if self.xbridge_id != 0 {
+                crate::xbridge_runtime().unregister(self.xbridge_id);
+            }
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
             return;
@@ -3773,14 +3777,30 @@ impl Shadow {
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
-        // The placed buffer aliases title memory and is not a separate
-        // physical allocation to account as a host copy.
+        // Reclassify the direct alias as shared system memory (L0) or local
+        // GPU memory (L1). It is not a second backing copy: the CPU and GPU
+        // address the same section pages.
         if shadow.xbridge_id != 0 {
             crate::xbridge_runtime().unregister(shadow.xbridge_id);
-            shadow.xbridge_id = 0;
         }
-        // Not a copy: not counted with them, and nothing asks what the
-        // title wrote there.
+        let xbridge_id = shadow.buffer.as_raw() as usize as u64;
+        let allocated_bytes = unsafe { shadow.buffer.GetDesc() }.Width;
+        let pool = unsafe { placed.heap.GetDesc() }.Properties.MemoryPoolPreference;
+        let class = if pool == D3D12_MEMORY_POOL_L0 {
+            crate::xbridge::MemoryClass::GpuShared
+        } else {
+            crate::xbridge::MemoryClass::GpuLocal
+        };
+        crate::xbridge_runtime().register(
+            xbridge_id,
+            allocated_bytes,
+            class,
+            crate::frame::current(),
+            true,
+        );
+        shadow.xbridge_id = xbridge_id;
+        shadow.last_xbridge_frame = AtomicU64::new(0);
+        // Not a copy: not counted with the shadow copies.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
