@@ -1875,10 +1875,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    if make {
-        if let Some((host, _)) = made.as_ref() {
-            host.touch_xbridge();
-        }
+    if make && let Some((host, _)) = made.as_ref() {
+        host.touch_xbridge();
     }
     made.clone()
 }
