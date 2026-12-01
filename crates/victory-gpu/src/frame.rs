@@ -252,6 +252,7 @@ pub(crate) extern "system" fn wait(
 /// next to a long one (a 16/33 alternation shows as many of them).
 mod pace {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     /// Upper edges of the bands, in milliseconds (the last band is open).
@@ -276,10 +277,20 @@ mod pace {
     }
 
     pub(super) fn begun() {
+        // Keep XBridge frame telemetry active even when the optional text
+        // pacing log is disabled. An atomic clock avoids a second frame lock.
+        static XBRIDGE_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        static XBRIDGE_LAST_US: AtomicU64 = AtomicU64::new(u64::MAX);
+        let now = Instant::now();
+        let start = *XBRIDGE_START.get_or_init(|| now);
+        let elapsed_us = now.saturating_duration_since(start).as_micros().min(u128::from(u64::MAX)) as u64;
+        let previous_us = XBRIDGE_LAST_US.swap(elapsed_us, Ordering::Relaxed);
+        if previous_us != u64::MAX {
+            crate::xbridge_runtime().record_frame_interval(elapsed_us.saturating_sub(previous_us), 55_000);
+        }
         if !on() {
             return;
         }
-        let now = Instant::now();
         let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
         let s = stats.get_or_insert_with(|| Stats {
             since: now,
@@ -293,7 +304,6 @@ mod pace {
         });
         if let Some(last) = s.last.replace(now) {
             let ms = (now - last).as_secs_f64() * 1e3;
-            crate::xbridge_runtime().record_frame_interval((ms * 1_000.0).round() as u64, 55_000);
             let band = BANDS.iter().position(|&edge| ms < edge).unwrap_or(BANDS.len());
             s.bands[band] += 1;
             s.sum_ms += ms;
