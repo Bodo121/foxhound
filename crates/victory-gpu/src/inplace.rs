@@ -153,6 +153,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             && STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len <= most()
         {
                 let host = crate::host::host()?;
+                if !supports_existing_heaps(&host.device) {
+                    return None;
+                }
                 let heap = match section_heap(&host.device, section) {
                     Ok(heap) => heap,
                     Err(error) => {
@@ -380,6 +383,36 @@ static SECTION_HEAPS: OnceLock<Mutex<HashMap<(usize, usize), SharedSectionHeap>>
 fn section_uma_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| !matches!(std::env::var("XBRIDGE_UMA_SECTIONS"), Ok(value) if value.trim() == "0"))
+}
+
+/// The existing-heap API is explicitly a special-purpose diagnostic
+/// capability. Query it per D3D12 device and use the direct section path
+/// only when the adapter advertises support; otherwise Foxhound keeps its
+/// established shadow-copy path.
+static EXISTING_HEAP_SUPPORT: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+
+fn supports_existing_heaps(device: &ID3D12Device) -> bool {
+    let key = device.as_raw() as usize;
+    let support_cache = EXISTING_HEAP_SUPPORT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&supported) = support_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return supported;
+    }
+    let mut feature = D3D12_FEATURE_DATA_EXISTING_HEAPS::default();
+    let supported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_EXISTING_HEAPS,
+            std::ptr::from_mut(&mut feature).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_EXISTING_HEAPS>() as u32,
+        )
+    }
+    .is_ok()
+        && feature.Supported != 0;
+    tracing::info!(
+        supported,
+        "XBridge D3D12 existing-system-memory heap capability"
+    );
+    support_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, supported);
+    supported
 }
 
 fn section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
