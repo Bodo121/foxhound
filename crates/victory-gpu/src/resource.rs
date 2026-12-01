@@ -2426,6 +2426,11 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    let xbridge_budget = crate::xbridge_runtime().budget();
+    let xbridge_vram_pressure = xbridge_budget.vram_budget > 0
+        && xbridge_budget.vram_used.saturating_mul(100)
+            >= xbridge_budget.vram_budget.saturating_mul(90);
+    let xbridge_frame = crate::frame::current();
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -2485,13 +2490,24 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        let idle_by_clock = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+        if used == 0
+            || !fills(&r.desc)
+            || (!idle_by_clock && !xbridge_vram_pressure)
+            || crate::texture::host_wrote(at)
+        {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                let xbridge_recommends_evict = xbridge_vram_pressure
+                    && host.xbridge_id != 0
+                    && matches!(
+                        crate::xbridge_runtime().placement_advice(host.xbridge_id, xbridge_frame),
+                        crate::xbridge::PlacementAdvice::MoveToHost | crate::xbridge::PlacementAdvice::Evict
+                    );
+                (idle_by_clock || xbridge_recommends_evict)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
