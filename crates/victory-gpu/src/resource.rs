@@ -2786,6 +2786,15 @@ impl HostTexture {
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
+        use windows::core::Interface;
+        let xbridge_id = texture.as_raw() as usize as u64;
+        crate::xbridge_runtime().register(
+            xbridge_id,
+            bytes,
+            crate::xbridge::MemoryClass::GpuLocal,
+            crate::frame::current(),
+            false,
+        );
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
@@ -2794,6 +2803,7 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
+            xbridge_id,
             filled: false,
             tiled: None,
             base: 0,
@@ -2819,6 +2829,7 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            xbridge_id: 0,
             filled: false,
             tiled: Some(tiled),
             base: 0,
@@ -2837,6 +2848,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.xbridge_id != 0 {
+            crate::xbridge_runtime().unregister(self.xbridge_id);
+        }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
