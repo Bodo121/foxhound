@@ -80,6 +80,10 @@ pub struct Telemetry {
     pub dirty_bytes: u64,
     pub bytes_moved: u64,
     pub transfer_batches: u64,
+    /// Live allocations registered from D3D12 GPU-local resources.
+    pub gpu_local_bytes: u64,
+    /// Live host-visible and CPU-side allocations registered by the backend.
+    pub host_bytes: u64,
     pub frame_interval_micros: u64,
     pub frame_stalls: u64,
 }
@@ -100,10 +104,12 @@ impl Runtime {
     }
 
     /// Update the host-reported memory budgets without overwriting tracked usage.
-    pub fn set_budgets(&self, vram_budget: u64, host_budget: u64) {
+    pub fn set_budgets(&self, vram_budget: u64, vram_used: u64, host_budget: u64, host_used: u64) {
         if let Ok(mut s) = self.state.lock() {
             s.budget.vram_budget = vram_budget;
+            s.budget.vram_used = vram_used;
             s.budget.host_budget = host_budget;
+            s.budget.host_used = host_used;
         }
     }
 
@@ -138,8 +144,10 @@ impl Runtime {
         s.resources.insert(id, r);
         s.telemetry.tracked_resources = s.resources.len();
         match class {
-            MemoryClass::GpuLocal => s.budget.vram_used = s.budget.vram_used.saturating_add(bytes),
-            MemoryClass::CpuFast | MemoryClass::GpuShared | MemoryClass::Staging | MemoryClass::Cold => s.budget.host_used = s.budget.host_used.saturating_add(bytes),
+            MemoryClass::GpuLocal => s.telemetry.gpu_local_bytes = s.telemetry.gpu_local_bytes.saturating_add(bytes),
+            MemoryClass::CpuFast | MemoryClass::GpuShared | MemoryClass::Staging | MemoryClass::Cold => {
+                s.telemetry.host_bytes = s.telemetry.host_bytes.saturating_add(bytes)
+            }
         }
         true
     }
@@ -148,8 +156,8 @@ impl Runtime {
         let mut s = self.state.lock().ok()?;
         let r = s.resources.remove(&id)?;
         match r.class {
-            MemoryClass::GpuLocal => s.budget.vram_used = s.budget.vram_used.saturating_sub(r.bytes),
-            _ => s.budget.host_used = s.budget.host_used.saturating_sub(r.bytes),
+            MemoryClass::GpuLocal => s.telemetry.gpu_local_bytes = s.telemetry.gpu_local_bytes.saturating_sub(r.bytes),
+            _ => s.telemetry.host_bytes = s.telemetry.host_bytes.saturating_sub(r.bytes),
         }
         s.telemetry.tracked_resources = s.resources.len();
         Some(r)
