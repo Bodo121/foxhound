@@ -84,6 +84,29 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// First and last allocation-granularity-aligned candidates in one free
+/// region, if the requested range fits wholly inside it.
+fn low_address_candidates(
+    region_start: usize,
+    region_end: usize,
+    size: usize,
+    granularity: usize,
+) -> Option<[usize; 2]> {
+    if granularity == 0 || region_end <= region_start {
+        return None;
+    }
+    let granularity = granularity.max(64 << 10);
+    let first = region_start
+        .max(granularity)
+        .div_ceil(granularity)
+        .saturating_mul(granularity);
+    if first >= region_end || size > region_end - first {
+        return None;
+    }
+    let last = (region_end - size) / granularity * granularity;
+    (last >= first).then_some([first, last])
+}
+
 /// Try explicit low-address holes when the address-requirements allocator
 /// cannot find the title's 32-bit reservation. Windows requires explicit
 /// base addresses to be aligned to the system allocation granularity and
@@ -132,32 +155,27 @@ fn reserve_low_address(
                 .saturating_mul(granularity);
             if first < region_end {
                 largest_free = largest_free.max(region_end - first);
-                if size <= region_end - first {
-                    let last = (region_end - size) / granularity * granularity;
-                    let candidates = [first, last];
-                    for (i, candidate) in candidates.into_iter().enumerate() {
-                        if (i == 1 && candidate == first)
-                            || candidate < first
-                            || candidate.checked_add(size).is_none_or(|end| end > region_end)
-                        {
-                            continue;
-                        }
-                        // SAFETY: this exact range was just queried as free;
-                        // VirtualAlloc2 atomically reserves it if still free.
-                        let at = unsafe {
-                            VirtualAlloc2(
-                                GetCurrentProcess(),
-                                candidate as *const c_void,
-                                size,
-                                kind,
-                                protect,
-                                std::ptr::null_mut(),
-                                0,
-                            )
-                        };
-                        if !at.is_null() {
-                            return (at, largest_free);
-                        }
+            }
+            if let Some(candidates) = low_address_candidates(region_start, region_end, size, granularity) {
+                for (i, candidate) in candidates.into_iter().enumerate() {
+                    if i == 1 && candidate == candidates[0] {
+                        continue;
+                    }
+                    // SAFETY: this exact range was just queried as free;
+                    // VirtualAlloc2 atomically reserves it if still free.
+                    let at = unsafe {
+                        VirtualAlloc2(
+                            GetCurrentProcess(),
+                            candidate as *const c_void,
+                            size,
+                            kind,
+                            protect,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    if !at.is_null() {
+                        return (at, largest_free);
                     }
                 }
             }
@@ -2982,6 +3000,26 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn low_address_candidates_are_aligned_and_stay_inside_the_free_region() {
+        assert_eq!(
+            low_address_candidates(0x12345, 0x500000, 0x200000, 0x10000),
+            Some([0x20000, 0x300000])
+        );
+        assert_eq!(low_address_candidates(0x10000, 0x200000, 0x200000, 0x10000), None);
+        assert_eq!(low_address_candidates(0x20000, 0x10000, 0x1000, 0x10000), None);
+    }
+
+    #[test]
+    fn committed_section_policy_keeps_large_or_low_headroom_allocations_sparse() {
+        let size = 1024 * MIB;
+        assert!(section_should_commit(size, Some(size + UMA_COMMIT_FLOOR), false, true));
+        assert!(!section_should_commit(size, Some(size + UMA_COMMIT_FLOOR - 1), false, true));
+        assert!(!section_should_commit(UMA_SECTION_MAX + 1, Some(64 * 1024 * MIB), false, true));
+        assert!(!section_should_commit(size, Some(64 * 1024 * MIB), false, false));
+        assert!(section_should_commit(6 * 1024 * MIB, None, true, false));
     }
 
     #[test]
