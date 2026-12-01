@@ -500,10 +500,41 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+const UMA_SECTION_MAX: usize = 1536 * MIB;
+const UMA_COMMIT_FLOOR: usize = 8 * 1024 * MIB;
+
+/// Available system commit in bytes. Committing a section reserves pagefile
+/// backing even before the game touches every page, so leave a large reserve
+/// for title allocations and Windows rather than treating free RAM as commit.
+fn available_commit_bytes() -> Option<usize> {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+    (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0)
+        .then(|| info.CommitLimit.saturating_sub(info.CommitTotal).saturating_mul(info.PageSize))
+}
+
+/// Prefer genuinely committed sections only for moderate page pools while
+/// Windows has plenty of commit headroom. These can be opened as D3D12 heaps
+/// and placed directly under guest virtual-memory views. Larger allocations
+/// keep the existing SEC_RESERVE/lazy-commit behavior.
+fn section_should_commit(size: usize, available: Option<usize>, wine: bool, enabled: bool) -> bool {
+    if wine {
+        return true;
+    }
+    enabled
+        && size <= UMA_SECTION_MAX
+        && available.is_some_and(|free| free >= size.saturating_add(UMA_COMMIT_FLOOR))
+}
 
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// SEC_COMMIT sections are directly openable as D3D12 heaps. Their pages
+    /// are already committed and must not be individually committed again.
+    fully_committed: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -565,6 +596,9 @@ impl Section {
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
+        if self.fully_committed {
+            return true;
+        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -792,24 +826,43 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
+    // A committed section can be opened directly as a D3D12 heap. Use it
+    // only for moderate page pools with ample commit headroom; 6.1 GiB
+    // streaming allocations remain sparse SEC_RESERVE sections.
+    let wine = on_wine();
+    let available_commit = available_commit_bytes();
+    let enabled = std::env::var("XBRIDGE_UMA_SECTIONS").is_ok_and(|v| v.trim() != "0")
+        || wine;
+    let mut fully_committed = section_should_commit(size, available_commit, wine, enabled);
+    // SAFETY: plain pagefile-backed section creation.
+    let mut handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if fully_committed { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
         )
     };
+    // A commit race or stricter system policy must not turn a successful
+    // lazy allocation into a fatal failure: retry with the old sparse mode.
+    if handle.is_null() && fully_committed && !wine {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(n, %error, "SEC_COMMIT page pool refused; retrying with SEC_RESERVE");
+        fully_committed = false;
+        // SAFETY: retry as a reserved pagefile-backed section.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -817,19 +870,28 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
+    tracing::info!(
+        pages = n,
+        section_mib = size >> 20,
+        backing = if fully_committed { "SEC_COMMIT (D3D12-openable)" } else { "SEC_RESERVE (lazy commit)" },
+        available_commit_mib = available_commit.unwrap_or(0) >> 20,
+        "XMem physical-page backing selected"
+    );
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // The D3D12 in-place path requires committed sections.
+    victory_gpu::title_memory_section(handle as usize, size as u64, fully_committed);
     let section = Arc::new(Section {
         handle,
         pages: n,
+        fully_committed,
         window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        committed: (0..n.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(if fully_committed { u64::MAX } else { 0 }))
+            .collect(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
