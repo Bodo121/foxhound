@@ -93,6 +93,8 @@ pub(crate) struct Shadow {
     id: u64,
     /// XBridge identity for the backing D3D12 resource (zero for in-place views).
     xbridge_id: u64,
+    /// Avoid taking XBridge's global registry lock more than once per frame.
+    last_xbridge_frame: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -3694,6 +3696,16 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    fn touch_xbridge(&self) {
+        if self.xbridge_id == 0 {
+            return;
+        }
+        let frame = crate::frame::current();
+        if self.last_xbridge_frame.swap(frame, Ordering::Relaxed) != frame {
+            crate::xbridge_runtime().touch(self.xbridge_id, frame);
+        }
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -3781,9 +3793,7 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
-        if self.xbridge_id != 0 {
-            crate::xbridge_runtime().touch(self.xbridge_id, crate::frame::current());
-        }
+        self.touch_xbridge();
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3842,6 +3852,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             xbridge_id,
+            last_xbridge_frame: AtomicU64::new(0),
             card: None,
             window: false,
             changes_only: Default::default(),
@@ -3876,9 +3887,7 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        if self.xbridge_id != 0 {
-            crate::xbridge_runtime().touch(self.xbridge_id, crate::frame::current());
-        }
+        self.touch_xbridge();
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
