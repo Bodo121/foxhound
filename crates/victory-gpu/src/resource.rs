@@ -1288,6 +1288,8 @@ pub(crate) struct HostTexture {
     bytes: u64,
     /// XBridge identity for the live D3D12 allocation (zero for tiled resources).
     xbridge_id: u64,
+    /// Avoid taking XBridge's global registry lock more than once per frame.
+    last_xbridge_frame: std::sync::atomic::AtomicU64,
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
@@ -1875,9 +1877,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     if make {
         if let Some((host, _)) = made.as_ref() {
-            if host.xbridge_id != 0 {
-                crate::xbridge_runtime().touch(host.xbridge_id, crate::frame::current());
-            }
+            host.touch_xbridge();
         }
     }
     made.clone()
@@ -2791,6 +2791,16 @@ impl HostTexture {
         self.flags
     }
 
+    fn touch_xbridge(&self) {
+        if self.xbridge_id == 0 {
+            return;
+        }
+        let frame = crate::frame::current();
+        if self.last_xbridge_frame.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+            crate::xbridge_runtime().touch(self.xbridge_id, frame);
+        }
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -2812,6 +2822,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             xbridge_id,
+            last_xbridge_frame: std::sync::atomic::AtomicU64::new(0),
             filled: false,
             tiled: None,
             base: 0,
@@ -2838,6 +2849,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             xbridge_id: 0,
+            last_xbridge_frame: std::sync::atomic::AtomicU64::new(0),
             filled: false,
             tiled: Some(tiled),
             base: 0,
