@@ -1,7 +1,8 @@
-//! `xmem.dll`: console memory, served from host memory. The GPU side works
-//! from CPU addresses (unified memory), so memory types and bandwidth
-//! classes change nothing here; what constrains addresses (alignment,
-//! 2 MiB pages, address-bit limits) is honoured.
+//! `xmem.dll`: console memory, served from host memory. Contiguous
+//! physical-page sections may be committed and opened as D3D12 system-memory
+//! heaps when commit headroom allows; other sections remain lazily committed.
+//! Low 32-bit virtual reservations retain the console's address constraints
+//! and use an explicit free-hole search if the constrained allocation fails.
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
