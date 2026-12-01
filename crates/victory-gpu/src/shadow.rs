@@ -91,6 +91,8 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// XBridge identity for the backing D3D12 resource (zero for in-place views).
+    xbridge_id: u64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -3290,6 +3292,9 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        if self.xbridge_id != 0 {
+            crate::xbridge_runtime().unregister(self.xbridge_id);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -3756,6 +3761,12 @@ impl Shadow {
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
+        // The placed buffer aliases title memory and is not a separate
+        // physical allocation to account as a host copy.
+        if shadow.xbridge_id != 0 {
+            crate::xbridge_runtime().unregister(shadow.xbridge_id);
+            shadow.xbridge_id = 0;
+        }
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3780,6 +3791,18 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        use windows::core::Interface;
+        let xbridge_id = buffer.as_raw() as usize as u64;
+        // Count the actual D3D12 buffer allocation, not only the requested
+        // title span (the driver may round the resource width).
+        let allocated_bytes = unsafe { buffer.GetDesc() }.Width;
+        crate::xbridge_runtime().register(
+            xbridge_id,
+            allocated_bytes,
+            crate::xbridge::MemoryClass::GpuLocal,
+            crate::frame::current(),
+            false,
+        );
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -3808,6 +3831,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            xbridge_id,
             card: None,
             window: false,
             changes_only: Default::default(),
