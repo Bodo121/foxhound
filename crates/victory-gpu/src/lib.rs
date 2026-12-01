@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Vendor-neutral memory and placement planning utilities from XBridge.
+pub use xbridge_runtime as xbridge;
+
 #[cfg(windows)]
 mod ahead;
 mod ambient;
