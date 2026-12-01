@@ -247,7 +247,7 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     let mut initial_error = None;
     let mut largest_low_hole = 0usize;
-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 {
+    if at.is_null() && base.is_null() && constrained && flags & ADDRESS_32BIT != 0 {
         initial_error = Some(std::io::Error::last_os_error().to_string());
         (at, largest_low_hole) = reserve_low_address(size, kind, protect, highest);
         if !at.is_null() {
@@ -831,8 +831,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // streaming allocations remain sparse SEC_RESERVE sections.
     let wine = on_wine();
     let available_commit = available_commit_bytes();
-    let enabled = std::env::var("XBRIDGE_UMA_SECTIONS").is_ok_and(|v| v.trim() != "0")
-        || wine;
+    let enabled = std::env::var("XBRIDGE_UMA_SECTIONS").map_or(true, |v| v.trim() != "0") || wine;
     let mut fully_committed = section_should_commit(size, available_commit, wine, enabled);
     // SAFETY: plain pagefile-backed section creation.
     let mut handle = unsafe {
