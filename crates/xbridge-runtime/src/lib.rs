@@ -292,11 +292,20 @@ mod tests {
     }
 
     #[test]
-    fn unregister_releases_accounted_bytes() {
+    fn allocation_telemetry_is_separate_from_dxgi_physical_usage() {
         let x = runtime();
         x.register(2, 256, MemoryClass::GpuLocal, 0, false);
-        assert_eq!(x.budget().vram_used, 256);
-        x.unregister(2);
+        assert_eq!(x.telemetry().gpu_local_bytes, 256);
         assert_eq!(x.budget().vram_used, 0);
+
+        // Physical usage and budgets come from DXGI, not our logical registry.
+        x.set_budgets(1_000, 700, 10_000, 500);
+        assert_eq!(x.budget().vram_used, 700);
+        assert_eq!(x.budget().host_used, 500);
+
+        x.unregister(2);
+        assert_eq!(x.telemetry().gpu_local_bytes, 0);
+        // Unregistering a tracked resource must not overwrite the DXGI sample.
+        assert_eq!(x.budget().vram_used, 700);
     }
 }
